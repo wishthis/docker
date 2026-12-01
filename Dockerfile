@@ -1,9 +1,8 @@
 # Wishthis - Official optimized docker image
 FROM php:8.3-apache-trixie AS builder
 
-# Git branch argument system
-ARG WISHTHIS_GITBRANCH=stable
-ENV WISHTHIS_GITBRANCH=$WISHTHIS_GITBRANCH
+# Branch or tag to build from wishthis/wishthis
+ARG WISHTHIS_GIT_REF=stable
 
 # System configuration and dependency installation in a single layer
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -20,9 +19,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && a2enmod rewrite \
   # PHP extensions configuration and installation in the same layer
   && docker-php-ext-configure intl \
-  && docker-php-ext-install -j$(nproc) exif gettext iconv intl mysqli pdo pdo_mysql \
+  && docker-php-ext-install -j"$(nproc)" exif gettext iconv intl mysqli pdo pdo_mysql \
   && docker-php-ext-configure gd --with-freetype=/usr/include/ --with-jpeg=/usr/include/ \
-  && docker-php-ext-install -j$(nproc) gd \
+  && docker-php-ext-install -j"$(nproc)" gd \
   # Sendmail configuration
   && echo "sendmail_path=/usr/sbin/sendmail -t -i" >> /usr/local/etc/php/conf.d/sendmail.ini \
   # Timezone configuration
@@ -39,9 +38,9 @@ ENV WISHTHIS_CONFIG=/var/www/html/src/config/
 COPY config/wishthis.conf /etc/apache2/sites-available/wishthis.conf
 RUN a2ensite wishthis.conf
 
-# Clone Wishthis project from GitHub
+# Clone the selected branch or tag of the Wishthis project
 WORKDIR $WISHTHIS_INSTALL
-RUN git clone -b $WISHTHIS_GITBRANCH https://github.com/wishthis/wishthis.git .
+RUN git clone --depth 1 --branch "$WISHTHIS_GIT_REF" https://github.com/wishthis/wishthis.git .
 
 # Prepare entrypoint script
 COPY script/entrypoint.sh /usr/local/bin/entrypoint.sh
@@ -50,15 +49,18 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 # Final image build
 FROM php:8.3-apache-trixie
 
-# Metadata
-LABEL maintainer="hiob <50a7f360-a150-43e4-8aa0-5e837f6c061c@corbeille.xyz>"
-LABEL author="hiob <50a7f360-a150-43e4-8aa0-5e837f6c061c@corbeille.xyz>"
-LABEL description="PHP 8.3 / Apache 2 / Wishthis (${WISHTHIS_GITBRANCH})"
+# Build arguments are stage-specific
+ARG WISHTHIS_GIT_REF=stable
 
 # Environment variables
 ENV WISHTHIS_INSTALL=/var/www/html
 ENV WISHTHIS_CONFIG=/var/www/html/src/config/
 ENV TZ=Europe/Paris
+
+# Metadata
+LABEL maintainer="hiob <50a7f360-a150-43e4-8aa0-5e837f6c061c@corbeille.xyz>"
+LABEL author="hiob <50a7f360-a150-43e4-8aa0-5e837f6c061c@corbeille.xyz>"
+LABEL description="PHP 8.3 / Apache 2 / Wishthis (${WISHTHIS_GIT_REF})"
 
 # Install minimal required packages for runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -107,4 +109,3 @@ USER www-data
 # Entrypoint and default command
 ENTRYPOINT ["sh", "/usr/local/bin/entrypoint.sh"]
 CMD ["/usr/sbin/apache2ctl", "-D", "FOREGROUND"]
-

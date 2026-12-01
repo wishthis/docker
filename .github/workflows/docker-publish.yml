@@ -1,85 +1,147 @@
 name: Publish Docker image
 
 on:
-  # Schedule daily at 12am
-  schedule: 
-    - cron: '0 0 * * *'  
-  # Triggers the workflow on push events but only for the main branch  
-  push:
-    branches: [main]
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
-  
+    inputs:
+      tag:
+        description: Upstream-Versionstag, for example v1.2.3
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
 jobs:
-  push_to_registries:
-    name: Push Docker image to multiple registries
+  discover_tags:
+    name: Find upstream version tags
     runs-on: ubuntu-latest
-    permissions:
-      packages: write
-      contents: read
+    outputs:
+      tags: ${{ steps.tags.outputs.tags }}
     steps:
-      - name: Check out the repo
-        uses: actions/checkout@v4
-      
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-      
+      - name: Fetch and validate upstream tags
+        id: tags
+        shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid tag '$REQUESTED_TAG'; expected vMAJOR.MINOR.PATCH, for example v1.2.3."
+            exit 1
+          fi
+
+          remote_tags="$(git ls-remote --tags --refs https://github.com/wishthis/wishthis.git)"
+          tags_json="$(
+            printf '%s\n' "$remote_tags" \
+              | awk -F/ '{print $NF}' \
+              | jq -Rsc '
+                  split("\n")
+                  | map(select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+                  | unique
+                '
+          )"
+
+          if ! jq -e --arg tag "$REQUESTED_TAG" 'index($tag) != null' <<< "$tags_json" >/dev/null; then
+            echo "::error::Tag '$REQUESTED_TAG' was not found among upstream vMAJOR.MINOR.PATCH tags."
+            exit 1
+          fi
+
+          echo "Discovered upstream version tags: $tags_json"
+          echo "tags=$tags_json" >> "$GITHUB_OUTPUT"
+
+  report_unpublished_tags:
+    name: Find tags without published images
+    needs: discover_tags
+    runs-on: ubuntu-latest
+    steps:
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
-      
-      - name: Log in to the Container registry
+
+      - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      
-      - name: Extract metadata (tags, labels) for Docker
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: |
-            hiob/wishthis
-            ghcr.io/${{ github.repository }}
-      
-      - name: STABLE - Build and push Docker images
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: true
-          tags: |
-            hiob/wishthis:stable
-            ghcr.io/${{ github.repository }}:stable
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: WISHTHIS_GITBRANCH=stable
-          cache-from: type=gha,scope=stable
-          cache-to: type=gha,scope=stable,mode=max
 
-      - name: DEVELOP - Build and push Docker images
-        uses: docker/build-push-action@v5
+      - name: Report tags without images in both registries
+        shell: bash
+        env:
+          TAGS_JSON: ${{ needs.discover_tags.outputs.tags }}
+          DOCKER_HUB_IMAGE: hiob/wishthis
+          GHCR_IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t upstream_tags < <(jq -r '.[]' <<< "$TAGS_JSON")
+          missing_tags=()
+
+          for tag in "${upstream_tags[@]}"; do
+            if docker manifest inspect "$DOCKER_HUB_IMAGE:$tag" >/dev/null 2>&1 \
+              && docker manifest inspect "$GHCR_IMAGE:$tag" >/dev/null 2>&1; then
+              echo "$tag: image exists in both registries"
+            else
+              echo "$tag: image missing from at least one registry"
+              missing_tags+=("$tag")
+            fi
+          done
+
+          {
+            echo "## Upstream tags without a published image in both registries"
+            echo
+            echo "These tags were checked but were not built or published by this job."
+            echo
+            if [ "${#missing_tags[@]}" -eq 0 ]; then
+              echo "All discovered tags have images in both registries."
+            else
+              for tag in "${missing_tags[@]}"; do
+                echo "- \`$tag\`"
+              done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish_selected_tag:
+    name: Build and publish ${{ inputs.tag }}
+    needs:
+      - discover_tags
+      - report_unpublished_tags
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the Docker repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push selected upstream tag
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: true
+          build-args: WISHTHIS_GIT_REF=${{ inputs.tag }}
           tags: |
-            hiob/wishthis:develop
-            ghcr.io/${{ github.repository }}:develop  
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: WISHTHIS_GITBRANCH=develop
-          cache-from: type=gha,scope=develop
-          cache-to: type=gha,scope=develop,mode=max
-            
-      - name: RELEASE-CANDIDATE - Build and push Docker images
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: true
-          tags: |
-            hiob/wishthis:release-candidate
-            ghcr.io/${{ github.repository }}:release-candidate
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: WISHTHIS_GITBRANCH=release-candidate
-          cache-from: type=gha,scope=rc
-          cache-to: type=gha,scope=rc,mode=max
+            hiob/wishthis:${{ inputs.tag }}
+            ghcr.io/${{ github.repository }}:${{ inputs.tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/wishthis/wishthis
+            org.opencontainers.image.version=${{ inputs.tag }}
+          cache-from: type=gha,scope=selected-upstream-tag
+          cache-to: type=gha,scope=selected-upstream-tag,mode=max
