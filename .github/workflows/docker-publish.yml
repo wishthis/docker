@@ -1,6 +1,8 @@
 name: Publish Docker image
 
 on:
+  schedule:
+    - cron: '0 0 * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -27,7 +29,7 @@ env:
 jobs:
   discover_tags:
     name: Find supported upstream version tags
-    if: inputs.mode == 'unpublished'
+    if: ${{ github.event_name == 'schedule' || inputs.mode == 'unpublished' }}
     runs-on: ubuntu-latest
     outputs:
       tags: ${{ steps.tags.outputs.tags }}
@@ -82,7 +84,7 @@ jobs:
         id: select
         shell: bash
         env:
-          MODE: ${{ inputs.mode }}
+          MODE: ${{ github.event_name == 'schedule' && 'unpublished' || inputs.mode }}
           REQUESTED_TAG: ${{ inputs.tag }}
           UPSTREAM_TAGS: ${{ needs.discover_tags.outputs.tags }}
           DOCKER_HUB_IMAGE: hiob/wishthis
