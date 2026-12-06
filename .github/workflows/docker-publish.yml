@@ -282,10 +282,12 @@ jobs:
             echo
             if [ "$image_count" -eq 0 ]; then
               echo "No images need to be built."
-            elif [[ "$DRY_RUN" == "true" ]]; then
-              echo "Images selected for build:"
             else
-              echo "Images selected for build and publish:"
+              if [[ "$DRY_RUN" == "true" ]]; then
+                echo "Images selected for build:"
+              else
+                echo "Images selected for build and publish:"
+              fi
               jq -r '.[] | "- `\(.name)` (`\(.ref)`) -> `\(.tags | join(", "))` at `\(.revision)`"' <<< "$images_json"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
