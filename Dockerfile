@@ -42,7 +42,8 @@ RUN a2ensite wishthis.conf
 WORKDIR $WISHTHIS_INSTALL
 ARG WISHTHIS_GIT_REF_PATH
 ARG WISHTHIS_GIT_REVISION
-RUN if [ -n "$WISHTHIS_GIT_REVISION" ]; then \
+RUN git config --global --add safe.directory "$WISHTHIS_INSTALL" \
+    && if [ -n "$WISHTHIS_GIT_REVISION" ]; then \
       git init . \
       && git remote add origin https://github.com/wishthis/wishthis.git \
       && git fetch --depth 1 origin "$WISHTHIS_GIT_REF_PATH" \
