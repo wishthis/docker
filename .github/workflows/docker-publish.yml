@@ -9,6 +9,11 @@ on:
         description: Optional upstream version tag to build, for example v1.2.3. Leave empty to publish all missing images.
         required: false
         type: string
+      dry_run:
+        description: Build selected images without publishing them.
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -247,6 +252,7 @@ jobs:
         shell: bash
         env:
           REQUESTED_TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
           REQUESTED_IMAGES: ${{ steps.requested.outputs.images || '[]' }}
           RELEASE_IMAGES: ${{ steps.releases.outputs.images || '[]' }}
           BRANCH_IMAGES: ${{ steps.branches.outputs.images || '[]' }}
@@ -270,9 +276,14 @@ jobs:
             else
               echo "All missing versions and changed branches"
             fi
+            if [[ "$DRY_RUN" == "true" ]]; then
+              echo "Dry run: selected images will be built but not published."
+            fi
             echo
             if [ "$image_count" -eq 0 ]; then
               echo "No images need to be built."
+            elif [[ "$DRY_RUN" == "true" ]]; then
+              echo "Images selected for build:"
             else
               echo "Images selected for build and publish:"
               jq -r '.[] | "- `\(.name)` (`\(.ref)`) -> `\(.tags | join(", "))` at `\(.revision)`"' <<< "$images_json"
@@ -280,7 +291,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish_images:
-    name: Build and publish ${{ matrix.image.tag }}
+    name: Build ${{ matrix.image.tag }}${{ inputs.dry_run && ' (dry run)' || '' }}
     needs: select_images
     if: ${{ needs.select_images.outputs.count > 0 }}
     runs-on: ubuntu-latest
@@ -296,12 +307,14 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to Docker Hub
+        if: ${{ !inputs.dry_run }}
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Log in to GHCR
+        if: ${{ !inputs.dry_run }}
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -328,11 +341,11 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build and push upstream image
+      - name: Build upstream image
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
+          push: ${{ !inputs.dry_run }}
           build-args: |
             WISHTHIS_GIT_REF=${{ matrix.image.name }}
             WISHTHIS_GIT_REF_PATH=${{ matrix.image.ref }}
