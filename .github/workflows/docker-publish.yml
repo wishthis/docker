@@ -5,16 +5,8 @@ on:
     - cron: '0 0 * * *'
   workflow_dispatch:
     inputs:
-      mode:
-        description: Which upstream version(s) to publish
-        required: true
-        type: choice
-        options:
-          - unpublished
-          - version
-        default: version
       tag:
-        description: Upstream version tag to build when mode is version, for example v1.2.3
+        description: Optional upstream version tag to build, for example v1.2.3. Leave empty to publish all missing images.
         required: false
         type: string
 
@@ -27,156 +19,275 @@ env:
   MIN_SUPPORTED_VERSION: v1.2.3
 
 jobs:
-  discover_tags:
-    name: Find supported upstream version tags
-    if: ${{ github.event_name == 'schedule' || inputs.mode == 'unpublished' }}
+  select_images:
+    name: Select upstream images to publish
     runs-on: ubuntu-latest
     outputs:
-      tags: ${{ steps.tags.outputs.tags }}
+      images: ${{ steps.combine.outputs.images }}
+      count: ${{ steps.combine.outputs.count }}
     steps:
-      - name: Fetch supported upstream version tags
-        id: tags
+      - name: Resolve upstream refs
         shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+          UPSTREAM_URL: https://github.com/wishthis/wishthis.git
         run: |
           set -euo pipefail
 
-          remote_tags="$(git ls-remote --tags --refs https://github.com/wishthis/wishthis.git)"
-          tags_json="$(
-            printf '%s\n' "$remote_tags" \
-              | awk -F/ '{print $NF}' \
-              | jq -Rsc --arg minimum "$MIN_SUPPORTED_VERSION" '
-                  split("\n")
-                  | map(select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
-                  | map(select(
-                      (ltrimstr("v") | split(".") | map(tonumber))
-                      >= ($minimum | ltrimstr("v") | split(".") | map(tonumber))
-                    ))
-                  | unique
-                '
-          )"
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            if [[ ! "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Invalid tag '$REQUESTED_TAG'; expected vMAJOR.MINOR.PATCH, for example v1.2.3."
+              exit 1
+            fi
 
-          echo "Discovered upstream version tags: $tags_json"
-          echo "tags=$tags_json" >> "$GITHUB_OUTPUT"
+            if ! jq -en --arg tag "$REQUESTED_TAG" --arg minimum "$MIN_SUPPORTED_VERSION" '
+              def version_tuple: ltrimstr("v") | split(".") | map(tonumber);
+              ($tag | version_tuple) >= ($minimum | version_tuple)
+            ' >/dev/null; then
+              echo "::error::Tag '$REQUESTED_TAG' is older than the minimum supported version '$MIN_SUPPORTED_VERSION'."
+              exit 1
+            fi
 
-  select_tags:
-    name: Select upstream versions to publish
-    needs: discover_tags
-    if: ${{ !cancelled() && (inputs.mode == 'version' || needs.discover_tags.result == 'success') }}
-    runs-on: ubuntu-latest
-    outputs:
-      tags: ${{ steps.select.outputs.tags }}
-      count: ${{ steps.select.outputs.count }}
-    steps:
+            remote_refs="$(git ls-remote --tags "$UPSTREAM_URL" \
+              "refs/tags/$REQUESTED_TAG" "refs/tags/$REQUESTED_TAG^{}")"
+          else
+            remote_refs="$(git ls-remote --tags --heads "$UPSTREAM_URL")"
+          fi
+
+          printf '%s\n' "$remote_refs" \
+            | awk 'NF == 2 { print $2 "\t" $1 }' \
+            | jq -Rn '[inputs | split("\t") | {ref: .[0], revision: .[1]}]' \
+            > "$RUNNER_TEMP/upstream-refs.json"
+
       - name: Log in to Docker Hub
+        if: ${{ !inputs.tag }}
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Log in to GHCR
+        if: ${{ !inputs.tag }}
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Select versions based on dispatch mode
-        id: select
+      - name: Select requested version
+        id: requested
+        if: ${{ inputs.tag != '' }}
         shell: bash
         env:
-          MODE: ${{ github.event_name == 'schedule' && 'unpublished' || inputs.mode }}
           REQUESTED_TAG: ${{ inputs.tag }}
-          UPSTREAM_TAGS: ${{ needs.discover_tags.outputs.tags }}
+        run: |
+          set -euo pipefail
+
+          revision="$(
+            jq -r --arg ref "refs/tags/$REQUESTED_TAG" '
+              [
+                .[]
+                | select(.ref == $ref or .ref == ($ref + "^{}"))
+              ]
+              | (
+                  [.[] | select(.ref | endswith("^{}")) | .revision][0]
+                  // .[0].revision
+                  // ""
+                )
+            ' "$RUNNER_TEMP/upstream-refs.json"
+          )"
+
+          if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Tag '$REQUESTED_TAG' was not found among upstream vMAJOR.MINOR.PATCH tags."
+            exit 1
+          fi
+
+          image_json="$(jq -cn \
+            --arg name "$REQUESTED_TAG" \
+            --arg ref "refs/tags/$REQUESTED_TAG" \
+            --arg revision "$revision" \
+            --arg tag "$REQUESTED_TAG" \
+            '[{name: $name, ref: $ref, revision: $revision, tag: $tag, tags: [$tag]}]')"
+          echo "images=$image_json" >> "$GITHUB_OUTPUT"
+
+      - name: Select unpublished versions
+        id: releases
+        if: ${{ !inputs.tag }}
+        shell: bash
+        env:
           DOCKER_HUB_IMAGE: hiob/wishthis
           GHCR_IMAGE: ghcr.io/${{ github.repository }}
         run: |
           set -euo pipefail
 
-          already_published_tags=()
+          supported_tags_json="$(
+            jq -c --arg minimum "$MIN_SUPPORTED_VERSION" '
+              def version_tuple: ltrimstr("v") | split(".") | map(tonumber);
+              [
+                .[]
+                | select(.ref | startswith("refs/tags/"))
+                | . as $record
+                | ($record.ref | sub("^refs/tags/"; "")) as $raw_tag
+                | {
+                    tag: (if ($raw_tag | endswith("^{}")) then $raw_tag[0:-3] else $raw_tag end),
+                    revision: $record.revision,
+                    peeled: ($raw_tag | endswith("^{}"))
+                  }
+                | select(.tag | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+              ]
+              | group_by(.tag)
+              | map(. as $tag_refs | {
+                  name: $tag_refs[0].tag,
+                  revision: ([$tag_refs[] | select(.peeled) | .revision][0] // $tag_refs[0].revision),
+                  ref: ("refs/tags/" + $tag_refs[0].tag),
+                  tag: $tag_refs[0].tag
+                })
+              | map(select((.name | version_tuple) >= ($minimum | version_tuple)))
+            ' "$RUNNER_TEMP/upstream-refs.json"
+          )"
 
-          case "$MODE" in
-            unpublished)
-              mapfile -t upstream_tags < <(jq -r '.[]' <<< "$UPSTREAM_TAGS")
-              selected_tags=()
+          selected_images=()
+          mapfile -t upstream_images < <(jq -c '.[]' <<< "$supported_tags_json")
 
-              for tag in "${upstream_tags[@]}"; do
-                if docker manifest inspect "$DOCKER_HUB_IMAGE:$tag" >/dev/null 2>&1 \
-                  && docker manifest inspect "$GHCR_IMAGE:$tag" >/dev/null 2>&1; then
-                  echo "$tag: image exists in both registries"
-                  already_published_tags+=("$tag")
-                else
-                  echo "$tag: image missing from at least one registry"
-                  selected_tags+=("$tag")
-                fi
-              done
+          for image in "${upstream_images[@]}"; do
+            name="$(jq -r '.name' <<< "$image")"
+            ref="$(jq -r '.ref' <<< "$image")"
+            revision="$(jq -r '.revision' <<< "$image")"
+            tag="$(jq -r '.tag' <<< "$image")"
 
-              tags_json="$(printf '%s\n' "${selected_tags[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
-              ;;
-            version)
-              if [[ -z "$REQUESTED_TAG" ]]; then
-                echo "::error::A version tag is required when mode is 'version'."
-                exit 1
-              fi
+            if docker manifest inspect "$DOCKER_HUB_IMAGE:$tag" >/dev/null 2>&1 \
+              && docker manifest inspect "$GHCR_IMAGE:$tag" >/dev/null 2>&1; then
+              echo "$tag: image exists in both registries"
+            else
+              echo "$tag: image missing from at least one registry"
+              selected_images+=("$(jq -cn \
+                --arg name "$name" \
+                --arg ref "$ref" \
+                --arg revision "$revision" \
+                --arg tag "$tag" \
+                '{name: $name, ref: $ref, revision: $revision, tag: $tag, tags: [$tag]}')")
+            fi
+          done
 
-              if [[ ! "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                echo "::error::Invalid tag '$REQUESTED_TAG'; expected vMAJOR.MINOR.PATCH, for example v1.2.3."
-                exit 1
-              fi
+          images_json="$(printf '%s\n' "${selected_images[@]}" | jq -Rsc '[split("\n")[] | select(length > 0) | fromjson]')"
+          echo "images=$images_json" >> "$GITHUB_OUTPUT"
 
-              if ! jq -en --arg tag "$REQUESTED_TAG" --arg minimum "$MIN_SUPPORTED_VERSION" '
-                def version_tuple: ltrimstr("v") | split(".") | map(tonumber);
-                ($tag | version_tuple) >= ($minimum | version_tuple)
-              ' >/dev/null; then
-                echo "::error::Tag '$REQUESTED_TAG' is older than the minimum supported version '$MIN_SUPPORTED_VERSION'."
-                exit 1
-              fi
+      - name: Select changed branch images
+        id: branches
+        if: ${{ !inputs.tag }}
+        shell: bash
+        env:
+          DOCKER_HUB_IMAGE: hiob/wishthis
+          GHCR_IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
 
-              remote_tag="$(git ls-remote --tags --refs https://github.com/wishthis/wishthis.git "refs/tags/$REQUESTED_TAG")"
-              if ! awk -v requested_ref="refs/tags/$REQUESTED_TAG" '$2 == requested_ref { found = 1 } END { exit !found }' <<< "$remote_tag"; then
-                echo "::error::Tag '$REQUESTED_TAG' was not found among upstream vMAJOR.MINOR.PATCH tags."
-                exit 1
-              fi
+          image_revision() {
+            local image="$1"
+            if ! docker manifest inspect "$image" >/dev/null 2>&1; then
+              printf ''
+              return
+            fi
 
-              tags_json="$(jq -cn --arg tag "$REQUESTED_TAG" '[$tag]')"
-              ;;
-            *)
-              echo "::error::Unsupported dispatch mode '$MODE'."
+            docker pull "$image" >/dev/null
+            docker image inspect --format='{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image"
+          }
+
+          branches=(develop release-candidate stable)
+          image_tags=(develop release-candidate latest)
+          extra_tags=("" "" stable)
+          selected_images=()
+
+          for index in "${!branches[@]}"; do
+            branch="${branches[$index]}"
+            tag="${image_tags[$index]}"
+            extra_tag="${extra_tags[$index]}"
+            ref="refs/heads/$branch"
+            revision="$(jq -r --arg ref "$ref" '[.[] | select(.ref == $ref) | .revision][0] // ""' "$RUNNER_TEMP/upstream-refs.json")"
+
+            if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Could not resolve upstream branch '$branch'."
               exit 1
-              ;;
-          esac
+            fi
 
-          tag_count="$(jq 'length' <<< "$tags_json")"
-          echo "Selected tags for mode '$MODE': $tags_json"
-          echo "tags=$tags_json" >> "$GITHUB_OUTPUT"
-          echo "count=$tag_count" >> "$GITHUB_OUTPUT"
+            tags_to_check=("$tag")
+            if [[ -n "$extra_tag" ]]; then
+              tags_to_check+=("$extra_tag")
+            fi
+
+            up_to_date=true
+            for tag_to_check in "${tags_to_check[@]}"; do
+              docker_hub_revision="$(image_revision "$DOCKER_HUB_IMAGE:$tag_to_check")"
+              ghcr_revision="$(image_revision "$GHCR_IMAGE:$tag_to_check")"
+              if [[ "$docker_hub_revision" != "$revision" || "$ghcr_revision" != "$revision" ]]; then
+                up_to_date=false
+              fi
+            done
+
+            if [ "$up_to_date" = true ]; then
+              echo "$branch -> ${tags_to_check[*]}: both registries are current at $revision"
+            else
+              echo "$branch -> ${tags_to_check[*]}: image update required for $revision"
+              tags_json="$(printf '%s\n' "${tags_to_check[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+              selected_images+=("$(jq -cn \
+                --arg name "$branch" \
+                --arg ref "$ref" \
+                --arg revision "$revision" \
+                --arg tag "$tag" \
+                --argjson tags "$tags_json" \
+                '{name: $name, ref: $ref, revision: $revision, tag: $tag, tags: $tags}')")
+            fi
+          done
+
+          images_json="$(printf '%s\n' "${selected_images[@]}" | jq -Rsc '[split("\n")[] | select(length > 0) | fromjson]')"
+          echo "images=$images_json" >> "$GITHUB_OUTPUT"
+
+      - name: Combine selected images
+        id: combine
+        shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+          REQUESTED_IMAGES: ${{ steps.requested.outputs.images || '[]' }}
+          RELEASE_IMAGES: ${{ steps.releases.outputs.images || '[]' }}
+          BRANCH_IMAGES: ${{ steps.branches.outputs.images || '[]' }}
+        run: |
+          set -euo pipefail
+
+          images_json="$(jq -cn \
+            --argjson requested "$REQUESTED_IMAGES" \
+            --argjson releases "$RELEASE_IMAGES" \
+            --argjson branches "$BRANCH_IMAGES" \
+            '$requested + $releases + $branches')"
+          image_count="$(jq 'length' <<< "$images_json")"
+          echo "images=$images_json" >> "$GITHUB_OUTPUT"
+          echo "count=$image_count" >> "$GITHUB_OUTPUT"
 
           {
             echo "## Docker image selection"
             echo
-            echo "Mode: \`$MODE\`"
-            echo
-            if [ "$tag_count" -eq 0 ]; then
-              echo "No tags need to be built."
+            if [[ -n "$REQUESTED_TAG" ]]; then
+              echo "Single version: \`$REQUESTED_TAG\`"
             else
-              echo "Tags selected for build and publish:"
-              jq -r '.[] | "- `" + . + "`"' <<< "$tags_json"
+              echo "All missing versions and changed branches"
             fi
-            if [ "$MODE" = unpublished ] && [ "${#already_published_tags[@]}" -gt 0 ]; then
-              echo
-              echo "Already published in both registries:"
-              printf '%s\n' "${already_published_tags[@]}" | sed 's/^/- `/' | sed 's/$/`/'
+            echo
+            if [ "$image_count" -eq 0 ]; then
+              echo "No images need to be built."
+            else
+              echo "Images selected for build and publish:"
+              jq -r '.[] | "- `\(.name)` (`\(.ref)`) -> `\(.tags | join(", "))` at `\(.revision)`"' <<< "$images_json"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  publish_tags:
-    name: Build and publish ${{ matrix.tag }}
-    needs: select_tags
-    if: ${{ needs.select_tags.outputs.count > 0 }}
+  publish_images:
+    name: Build and publish ${{ matrix.image.tag }}
+    needs: select_images
+    if: ${{ needs.select_images.outputs.count > 0 }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        tag: ${{ fromJson(needs.select_tags.outputs.tags) }}
+        image: ${{ fromJson(needs.select_images.outputs.images) }}
     steps:
       - name: Check out the Docker repository
         uses: actions/checkout@v4
@@ -197,17 +308,39 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push upstream tag
+      - name: Prepare image tags
+        id: image_tags
+        shell: bash
+        env:
+          IMAGE_TAGS: ${{ toJSON(matrix.image.tags) }}
+          DOCKER_HUB_IMAGE: hiob/wishthis
+          GHCR_IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t image_tags < <(jq -r '.[]' <<< "$IMAGE_TAGS")
+          {
+            echo "tags<<EOF"
+            for tag in "${image_tags[@]}"; do
+              echo "$DOCKER_HUB_IMAGE:$tag"
+              echo "$GHCR_IMAGE:$tag"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push upstream image
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          build-args: WISHTHIS_GIT_REF=${{ matrix.tag }}
-          tags: |
-            hiob/wishthis:${{ matrix.tag }}
-            ghcr.io/${{ github.repository }}:${{ matrix.tag }}
+          build-args: |
+            WISHTHIS_GIT_REF=${{ matrix.image.name }}
+            WISHTHIS_GIT_REF_PATH=${{ matrix.image.ref }}
+            WISHTHIS_GIT_REVISION=${{ matrix.image.revision }}
+          tags: ${{ steps.image_tags.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/wishthis/wishthis
-            org.opencontainers.image.version=${{ matrix.tag }}
-          cache-from: type=gha,scope=upstream-${{ matrix.tag }}
-          cache-to: type=gha,scope=upstream-${{ matrix.tag }},mode=max
+            org.opencontainers.image.version=${{ matrix.image.tag }}
+            org.opencontainers.image.revision=${{ matrix.image.revision }}
+          cache-from: type=gha,scope=publish-${{ matrix.image.tag }}
+          cache-to: type=gha,scope=publish-${{ matrix.image.tag }},mode=max

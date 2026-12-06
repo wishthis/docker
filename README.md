@@ -10,12 +10,16 @@ Always refer you to [wishthis documentation](https://github.com/wishthis/wishthi
 You can find support and an updated documentation on our [Github's repository](https://github.com/wishthis/docker/).
 We host ours docker images on [Docker's hub](https://hub.docker.com/r/hiob/wishthis) or [ghcr.io](https://ghcr.io/wishthis/docker)
 
-Three tags/images are avalaibles: 
+Three branch images are available under these tags:
+- **latest / stable** : for Wishthis's [*stable branch*](https://github.com/wishthis/wishthis/tree/stable)
+- **release-candidate** : for Wishthis's [*release-candidate branch*](https://github.com/wishthis/wishthis/tree/release-candidate)
 - **develop** : for Wishthis's [*develop branch*](https://github.com/wishthis/wishthis/tree/develop)
-- **release-candidate** : for Wishthis's [*release-candidate branch*](https://github.com/wishthis/wishthis/tree/release-candidate) **RECOMMENDED**
-- **stable** : for Wishthis's [*stable branch*](https://github.com/wishthis/wishthis/tree/stable)
 
-### Docker-compose
+These branch tags are checked daily and rebuilt when the upstream commit differs from the revision recorded in either registry.
+
+Additionally, we build an image for every release, tagged with its SemVer version.
+
+### Docker Compose
 Always refer you to [Docker compose documentation](https://docs.docker.com/compose/reference/).
 
 Here a sample of [docker-compose.yml](sample/docker-compose.yml.sample). MySQL server isn't included in image, you should set it in another container :
@@ -28,7 +32,7 @@ services:
   wishthis:
     container_name: wishthis
     restart: unless-stopped
-    image: hiob/wishthis:stable
+    image: hiob/wishthis
     environment:
       - VIRTUAL_HOST=sub.domain.ext
     ports:

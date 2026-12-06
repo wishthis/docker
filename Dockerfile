@@ -40,7 +40,17 @@ RUN a2ensite wishthis.conf
 
 # Clone the selected branch or tag of the Wishthis project
 WORKDIR $WISHTHIS_INSTALL
-RUN git clone --depth 1 --branch "$WISHTHIS_GIT_REF" https://github.com/wishthis/wishthis.git .
+ARG WISHTHIS_GIT_REF_PATH
+ARG WISHTHIS_GIT_REVISION
+RUN if [ -n "$WISHTHIS_GIT_REVISION" ]; then \
+      git init . \
+      && git remote add origin https://github.com/wishthis/wishthis.git \
+      && git fetch --depth 1 origin "$WISHTHIS_GIT_REF_PATH" \
+      && git checkout --detach FETCH_HEAD \
+      && test "$(git rev-parse HEAD)" = "$WISHTHIS_GIT_REVISION"; \
+    else \
+      git clone --depth 1 --branch "$WISHTHIS_GIT_REF" https://github.com/wishthis/wishthis.git .; \
+    fi
 
 # Prepare entrypoint script
 COPY script/entrypoint.sh /usr/local/bin/entrypoint.sh
